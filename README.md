@@ -4,12 +4,18 @@ Fork of [Nemirtingas/OpenXInput](https://github.com/Nemirtingas/OpenXInput) used
 
 ## What changed from upstream
 
-One addition in [`src/OpenXinput.cpp`](src/OpenXinput.cpp):
+The HIDMaestro filter, in [`src/OpenXinput.cpp`](src/OpenXinput.cpp):
 
-- `IsHidMaestroInterface(DevicePath)` is a self-contained PnP walk (cfgmgr32 + devpkey, no external deps). Fast-path substring-matches the interface symlink for `HIDMAESTRO` / `HMCOMPANION`, then falls back to a depth-4 parent walk checking `DEVPKEY_Device_HardwareIds` for `HIDMAESTRO`.
-- One call site in `EnumerateXInputDevices`: right after `GetDeviceInterfaceDetail` returns a `DevicePath`, before `OpenDevice`. HM interfaces are skipped before registration, so they never occupy a user-index. Surviving non-HM interfaces pack `0..N-1` naturally via the existing enumeration logic.
+- `IsHidMaestroInterface(DevicePath)` answers whether an XUSB interface belongs to a HIDMaestro controller. It looks for `HIDMAESTRO` in the interface path. If the path does not name it, it reads `DEVPKEY_Device_HardwareIds` of five device nodes through cfgmgr32, the node that carries the interface and the four above it, and looks for `HIDMAESTRO` in each ID.
+- Two call sites ask it. `EnumerateXInputDevices` skips a HIDMaestro interface before it opens the device, so the interface never takes a user index and the other interfaces fill the indexes from 0 up. `QuickDriverEnum::GetNext`, which the battery and audio quick paths use, skips it as well.
+- Five nodes reach the one node HIDMaestro marks when it presents an Xbox One or Series pad on its USB/IP driver: the emulated host controller, four nodes above the HID node that carries the XUSB interface. PadForge mirrors the count in `HidMaestroAncestry.OpenXInputParents`. [`test/hidmaestro_walk.cpp`](test/hidmaestro_walk.cpp) holds the device trees and runs the walk and both enumerations against them.
 
-No other changes beyond upstream `OpenXinput1_4`.
+The fork's other changes:
+
+- The CMake default of `OPENXINPUT_XUSER_MAX_COUNT` is 16.
+- `XInputPowerOffController` and `XInputGetBatteryInformation` send their request to a device that reports an XUSB version below 1.2, as a Bluetooth Xbox One or Series pad does.
+- `OpenXInputGetDeviceIdentityV1`, ordinal 1002, returns the cached identity and interface path of the device in a slot.
+- `OpenXInputGetStateExtendedV1`, ordinal 1003, returns the state with the six report bytes that follow `sThumbRY`.
 
 ## Why
 
@@ -33,7 +39,7 @@ Each build writes `bin/Release/Xinput1_4.dll` under its build directory. PadForg
 
 Ship only that file. The build also produces a `devobj.dll`, which is a link-time stub whose exports return a fill value. Placed beside an application, it replaces the system library for the whole process.
 
-The ARM64 build cross-compiles on an x64 machine that has the MSVC ARM64 build tools. Its export table matches the x64 build, including the ordinal-only entries 100 to 104, 108, and 109 that SDL resolves. It has not run on ARM64 hardware.
+The ARM64 build cross-compiles on an x64 machine that has the MSVC ARM64 build tools. Its export table matches the x64 build, including the ordinal-only entries 100 to 104, 108, and 109 that SDL resolves. The build of 6af3c14 has run on Windows 11 ARM64, where it answered `XInputGetState` (hifihedgehog/SDL#51).
 
 ## Licensing
 

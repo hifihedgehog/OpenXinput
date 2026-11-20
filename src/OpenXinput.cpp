@@ -3,7 +3,7 @@
 
 /* PadForge/HIDMaestro classifier: walks the PnP parent chain of an
    XUSB device-interface path, looking for "HIDMaestro" in the Hardware
-   IDs of the interface's devnode or any of its ancestors.  Returns
+   IDs of the interface's devnode or of the four nodes above it.  Returns
    true iff the interface is backed by a HIDMaestro virtual controller.
    Self-contained on top of cfgmgr32.h + devpkey.h; no SDL or external
    dependencies.  Used at enumeration time to skip HM interfaces before
@@ -30,10 +30,36 @@ static bool IsHidMaestroInterface(LPCWSTR DevicePath)
         }
     }
 
-    /* PnP walk.  For HIDMaestro Xbox-family profiles, the HID child
-       spoofs the real gamepad's hardware IDs at depth 0; the HIDMaestro
-       marker appears on a depth 1+ ancestor.  Depth 4 covers it with
-       margin. */
+    /* PnP walk. It reads five nodes: the node that carries the interface
+       and the four above it, the reach of the SDL fork's HID filter
+       (HM_FILTER_MAX_DEPTH in src/hidapi/windows/hid.c). PadForge mirrors
+       the count (HidMaestroAncestry.OpenXInputParents), so change both
+       together.
+
+       A controller on HIDMaestro's own driver carries the marker on the
+       node HIDMaestro creates: the interface's own node, or the one above
+       a HID node that spoofs the real gamepad's hardware IDs
+       (root\HIDMaestroXUSB and root\HIDMaestro in HIDMaestro's
+       PresentationPlan.cs). A controller on HIDMaestro's USB/IP driver is a
+       USB device with genuine IDs, bound by Windows' own drivers, and the
+       one marked node is the emulated host controller, which HIDMaestro
+       stamps with the hardware ID ROOT\HIDMAESTRO_UDE. Windows' drivers
+       decide how far below it the XUSB interface sits. xusb22, for an
+       Xbox 360 pad, puts the interface on the USB device, two nodes below.
+       An Xbox One or Series pad is served by dc1-controller under the
+       xboxgip filter, which presents a HID device, and xinputhid puts the
+       interface on the HID node, four below. Read on Windows 11 ARM64 with
+       HIDMaestro 2.3.0 (hifihedgehog/SDL#51):
+
+         depth 0  HID\VID_045E&PID_02FF&IG_00\...   the XUSB interface
+         depth 1  USB\VID_045E&PID_02FF&IG_00\...
+         depth 2  USB\VID_045E&PID_0B13\HM...
+         depth 3  USB\ROOT_HUB30\...
+         depth 4  ROOT\USB\0000                     ROOT\HIDMAESTRO_UDE
+
+       A walk of four nodes ended at that root hub, and the controller
+       kept a slot. A real pad attached over usbip-win2 to a host
+       controller HIDMaestro has stamped gets no slot either. */
     ULONG  size = 0;
     DEVPROPTYPE type = 0;
     WCHAR  instanceId[MAX_DEVICE_ID_LEN] = { 0 };
@@ -46,7 +72,7 @@ static bool IsHidMaestroInterface(LPCWSTR DevicePath)
     if (CM_Locate_DevNodeW(&devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
         return false;
 
-    const int maxDepth = 4;
+    const int maxDepth = 5;
     for (int depth = 0; depth < maxDepth; ++depth) {
         ULONG hwSize = 0;
         DEVPROPTYPE hwType = 0;
