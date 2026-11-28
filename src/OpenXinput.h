@@ -515,6 +515,33 @@ DWORD WINAPI OpenXInputGetStateExtendedV1(DWORD dwUserIndex, OPENXINPUT_STATE_EX
 
 typedef DWORD(WINAPI OpenXInputGetStateExtendedV1_t)(DWORD, OPENXINPUT_STATE_EXTENDED_V1*);
 
+// The state with the system buttons of the same reply. XInputGetStateEx and
+// XInputGetSystemButtons each ask the driver for the gamepad state, and this
+// asks once. systemButtonsValid is 1 when the buttons come from that reply,
+// and 0 with the buttons zeroed when another XInput serves the call, where
+// XInputGetSystemButtons returns ERROR_ACCESS_DENIED.
+typedef struct _OPENXINPUT_STATE_SYSTEM_V1
+{
+    DWORD cbSize;                        // sizeof(OPENXINPUT_STATE_SYSTEM_V1)
+    XINPUT_STATE state;                  // As XInputGetStateEx returns it, guide button included
+    DWORD systemButtonsValid;
+    XINPUT_SYSTEM_BUTTONS systemButtons; // As XInputGetSystemButtons returns them
+} OPENXINPUT_STATE_SYSTEM_V1;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Returns what XInputGetStateEx returns, and ERROR_INVALID_PARAMETER for a
+// null pointer or a cbSize other than sizeof(OPENXINPUT_STATE_SYSTEM_V1).
+DWORD WINAPI OpenXInputGetStateSystemV1(DWORD dwUserIndex, OPENXINPUT_STATE_SYSTEM_V1* pState);
+
+#ifdef __cplusplus
+}
+#endif
+
+typedef DWORD(WINAPI OpenXInputGetStateSystemV1_t)(DWORD, OPENXINPUT_STATE_SYSTEM_V1*);
+
 
 #ifdef __cplusplus
 extern "C" {

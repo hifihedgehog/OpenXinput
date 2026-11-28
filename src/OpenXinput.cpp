@@ -431,6 +431,11 @@ struct GetStateExtendedApiParam_t
     OPENXINPUT_STATE_EXTENDED_V1* pState;
 };
 
+struct GetStateSystemApiParam_t
+{
+    OPENXINPUT_STATE_SYSTEM_V1* pState;
+};
+
 struct GetDeviceUSBIdsApiParam_t
 {
     WORD* pVendorId;
@@ -652,6 +657,7 @@ static HRESULT(*g_pfnGetStateDispatcher)(DeviceInfo_t* pDevice, void* pParams, D
 static HRESULT(*g_pfnSetVibrationDispatcher)(DeviceInfo_t* pDevice, void* pParams, DWORD reserved);
 static HRESULT(*g_pfnGetSystemButtonsDispatcher)(DeviceInfo_t* pDevice, void* pParams, DWORD reserved);
 static HRESULT(*g_pfnGetStateExtendedDispatcher)(DeviceInfo_t* pDevice, void* pParams, DWORD reserved);
+static HRESULT(*g_pfnGetStateSystemDispatcher)(DeviceInfo_t* pDevice, void* pParams, DWORD reserved);
 
 }
 }
@@ -1758,6 +1764,28 @@ HRESULT GetStateExtended(DeviceInfo_t* pDevice, void* pParams, DWORD reserved)
     return Utilities::SafeCopyToUntrustedBuffer(pApiParam->pState, &state, sizeof(state));
 }
 
+// The state and the system buttons from one request. Each reply fills both
+// (CopyGamepadStateToDeviceInfo), where GetState and GetSystemButtons each
+// send a request of their own (hifihedgehog/SDL#58)
+HRESULT GetStateSystem(DeviceInfo_t* pDevice, void* pParams, DWORD reserved)
+{
+    HRESULT hr;
+    GetStateSystemApiParam_t* pApiParam = (GetStateSystemApiParam_t*)pParams;
+    OPENXINPUT_STATE_SYSTEM_V1 state;
+
+    if (IsDeviceInactive(pDevice))
+        return E_FAIL;
+
+    if ((hr = DriverComm::GetLatestDeviceInfo(pDevice)) < 0)
+        return hr;
+
+    state.cbSize = sizeof(state);
+    state.state = pDevice->DeviceState;
+    state.systemButtonsValid = 1;
+    state.systemButtons = pDevice->SystemButtons;
+    return Utilities::SafeCopyToUntrustedBuffer(pApiParam->pState, &state, sizeof(state));
+}
+
 }
 
 namespace Disabled {
@@ -1805,6 +1833,22 @@ HRESULT GetStateExtended(DeviceInfo_t* pDevice, void* pParams, DWORD reserved)
     // As Disabled::GetState: a neutral state whose packet number moves
     state.cbSize = sizeof(state);
     state.state.dwPacketNumber = pDevice->DeviceState.dwPacketNumber + 1;
+    return Utilities::SafeCopyToUntrustedBuffer(pApiParam->pState, &state, sizeof(state));
+}
+
+HRESULT GetStateSystem(DeviceInfo_t* pDevice, void* pParams, DWORD reserved)
+{
+    GetStateSystemApiParam_t* pApiParam = (GetStateSystemApiParam_t*)pParams;
+    OPENXINPUT_STATE_SYSTEM_V1 state = {};
+
+    if (IsDeviceInactive(pDevice))
+        return E_FAIL;
+
+    // As Disabled::GetState and Disabled::GetSystemButtons: a neutral state
+    // whose packet number moves, and no system button
+    state.cbSize = sizeof(state);
+    state.state.dwPacketNumber = pDevice->DeviceState.dwPacketNumber + 1;
+    state.systemButtonsValid = 1;
     return Utilities::SafeCopyToUntrustedBuffer(pApiParam->pState, &state, sizeof(state));
 }
 
@@ -1912,6 +1956,7 @@ void OnEnableSettingChanged(BOOL bEnabled)
         g_pfnSetVibrationDispatcher = Enabled::SetVibration;
         g_pfnGetSystemButtonsDispatcher = Enabled::GetSystemButtons;
         g_pfnGetStateExtendedDispatcher = Enabled::GetStateExtended;
+        g_pfnGetStateSystemDispatcher = Enabled::GetStateSystem;
     }
     else
     {
@@ -1919,6 +1964,7 @@ void OnEnableSettingChanged(BOOL bEnabled)
         g_pfnSetVibrationDispatcher = Disabled::SetVibration;
         g_pfnGetSystemButtonsDispatcher = Disabled::GetSystemButtons;
         g_pfnGetStateExtendedDispatcher = Disabled::GetStateExtended;
+        g_pfnGetStateSystemDispatcher = Disabled::GetStateSystem;
     }
 }
 
@@ -4212,6 +4258,39 @@ DWORD WINAPI OpenXInputGetStateExtendedV1(DWORD dwUserIndex, OPENXINPUT_STATE_EX
         apiParam.pState = pState;
 
         hr = XInputCore::ProcessAPIRequest(dwUserIndex, XInputInternal::DeviceInfo::g_pfnGetStateExtendedDispatcher, &apiParam, 1, FALSE);
+        result = XInputReturnCodeFromHRESULT(hr);
+    }
+    return result;
+}
+
+DWORD WINAPI OpenXInputGetStateSystemV1(DWORD dwUserIndex, OPENXINPUT_STATE_SYSTEM_V1* pState)
+{
+    static_assert(sizeof(OPENXINPUT_STATE_SYSTEM_V1) == 56, "State and system buttons ABI size");
+    static_assert(offsetof(OPENXINPUT_STATE_SYSTEM_V1, systemButtons) == 24, "State and system buttons ABI layout");
+
+    GetStateSystemApiParam_t apiParam;
+    DWORD result;
+    HRESULT hr;
+
+    if (pState == nullptr || pState->cbSize != sizeof(*pState))
+        return ERROR_INVALID_PARAMETER;
+
+    if (dwUserIndex >= XUSER_MAX_COUNT)
+        return ERROR_BAD_ARGUMENTS;
+
+    if (XInputCore::g_pfnXInputGetState_Override)
+    {
+        // Another XInput serves the state, as XInputGetStateEx has it, and
+        // XInputGetSystemButtons refuses: no system buttons come with it
+        pState->systemButtonsValid = 0;
+        ZeroMemory(&pState->systemButtons, sizeof(pState->systemButtons));
+        result = XInputCore::g_pfnXInputGetState_Override(dwUserIndex, &pState->state);
+    }
+    else
+    {
+        apiParam.pState = pState;
+
+        hr = XInputCore::ProcessAPIRequest(dwUserIndex, XInputInternal::DeviceInfo::g_pfnGetStateSystemDispatcher, &apiParam, 1, FALSE);
         result = XInputReturnCodeFromHRESULT(hr);
     }
     return result;
