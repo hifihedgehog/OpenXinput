@@ -15,6 +15,123 @@
 #include <wctype.h>
 #pragma comment(lib, "cfgmgr32.lib")
 
+/* IsHidMaestroInterface's answer for each XUSB interface path, so a battery
+   read or a rescan asks the device tree once per interface
+   (hifihedgehog/SDL#67). HIDMaestro 2.4.2 gives a Bluetooth pad's
+   interface the path a real pad on its transport has, with no "HIDMaestro"
+   in it, so the substring scan no longer settles it, and each battery read
+   then cost four cfgmgr32 calls and an allocation for each such pad.
+
+   An answer holds while the list of XUSB interfaces stays the same: the two
+   enumerations that ask read the whole list first (HmCacheListPass), and a
+   list unlike the one the last pass read forgets every answer. Two answers
+   are never kept, so the next pass asks the tree again, as every pass did
+   before:
+   - One from a walk that a cfgmgr32 failure cut short, since an interface
+     can be listed before its node reads.
+   - A no from a walk that passed a usbip-win2 host controller without
+     HIDMaestro's hardware ID. HIDMaestro adds that ID only when it can
+     take its transport lock, so it can land after a persona's interface is
+     listed (UsbipDriverInstaller.StampOwnerHardwareIdOnChange).
+   The SDL fork's HID filter keeps its answers per path the same way
+   (hm_cache in src/hidapi/windows/hid.c). The table holds 64 paths, and a
+   path past that is walked each time. */
+#define HM_CACHE_CAPACITY 64
+
+struct HmCacheEntry
+{
+    WCHAR* path;
+    bool isHidMaestro;
+};
+
+static SRWLOCK g_hmCacheLock = SRWLOCK_INIT;
+static HmCacheEntry g_hmCache[HM_CACHE_CAPACITY];
+static DWORD g_hmCacheCount = 0;
+// Advances each time the answers are forgotten, so a walk that began
+// before keeps nothing
+static DWORD g_hmCacheGeneration = 0;
+// The list the last pass read to its end
+static bool g_hmCacheListKnown = false;
+static UINT64 g_hmCacheListHash = 0;
+
+// The caller holds g_hmCacheLock exclusively
+static void HmCacheForgetLocked()
+{
+    for (DWORD i = 0; i < g_hmCacheCount; ++i)
+    {
+        free(g_hmCache[i].path);
+        g_hmCache[i].path = nullptr;
+    }
+    g_hmCacheCount = 0;
+    ++g_hmCacheGeneration;
+}
+
+// Forgets every answer and the list they were kept for
+static void HmCacheForget()
+{
+    AcquireSRWLockExclusive(&g_hmCacheLock);
+    HmCacheForgetLocked();
+    g_hmCacheListKnown = false;
+    g_hmCacheListHash = 0;
+    ReleaseSRWLockExclusive(&g_hmCacheLock);
+}
+
+// Gives the kept answer for the path, if any, and the generation a walk
+// that follows must store with
+static bool HmCacheLookup(LPCWSTR path, bool* isHidMaestro, DWORD* generation)
+{
+    bool found = false;
+
+    AcquireSRWLockShared(&g_hmCacheLock);
+    *generation = g_hmCacheGeneration;
+    for (DWORD i = 0; i < g_hmCacheCount; ++i)
+    {
+        if (_wcsicmp(g_hmCache[i].path, path) == 0)
+        {
+            *isHidMaestro = g_hmCache[i].isHidMaestro;
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_hmCacheLock);
+    return found;
+}
+
+// Keeps a walk's answer, unless the answers were forgotten since the lookup
+// that gave the generation
+static void HmCacheStore(LPCWSTR path, bool isHidMaestro, DWORD generation)
+{
+    const size_t bytes = (wcslen(path) + 1) * sizeof(WCHAR);
+    WCHAR* copy = (WCHAR*)malloc(bytes);
+
+    if (copy == nullptr)
+        return;
+    memcpy(copy, path, bytes);
+
+    AcquireSRWLockExclusive(&g_hmCacheLock);
+    if (generation == g_hmCacheGeneration && g_hmCacheCount < HM_CACHE_CAPACITY)
+    {
+        bool kept = false;
+        for (DWORD i = 0; i < g_hmCacheCount; ++i)
+        {
+            if (_wcsicmp(g_hmCache[i].path, path) == 0)
+            {
+                kept = true;
+                break;
+            }
+        }
+        if (!kept)
+        {
+            g_hmCache[g_hmCacheCount].path = copy;
+            g_hmCache[g_hmCacheCount].isHidMaestro = isHidMaestro;
+            ++g_hmCacheCount;
+            copy = nullptr;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_hmCacheLock);
+    free(copy);
+}
+
 static bool IsHidMaestroInterface(LPCWSTR DevicePath)
 {
     if (DevicePath == nullptr || DevicePath[0] == L'\0') return false;
@@ -29,6 +146,11 @@ static bool IsHidMaestroInterface(LPCWSTR DevicePath)
                 _wcsnicmp(DevicePath + i, L"HIDMAESTRO", 10) == 0) return true;
         }
     }
+
+    bool isHidMaestro = false;
+    DWORD generation = 0;
+    if (HmCacheLookup(DevicePath, &isHidMaestro, &generation))
+        return isHidMaestro;
 
     /* PnP walk. It reads five nodes: the node that carries the interface
        and the four above it, the reach of the SDL fork's HID filter
@@ -72,12 +194,17 @@ static bool IsHidMaestroInterface(LPCWSTR DevicePath)
     if (CM_Locate_DevNodeW(&devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
         return false;
 
+    // Every node gave its hardware IDs or had none, and the walk ended at
+    // its depth or at the root, so a no can be kept
+    bool settled = true;
+    // A usbip-win2 host controller without HIDMaestro's ID was read
+    bool unmarkedTransport = false;
     const int maxDepth = 5;
     for (int depth = 0; depth < maxDepth; ++depth) {
         ULONG hwSize = 0;
         DEVPROPTYPE hwType = 0;
-        CM_Get_DevNode_PropertyW(devInst, &DEVPKEY_Device_HardwareIds,
-                                 &hwType, nullptr, &hwSize, 0);
+        CONFIGRET cr = CM_Get_DevNode_PropertyW(devInst, &DEVPKEY_Device_HardwareIds,
+                                                &hwType, nullptr, &hwSize, 0);
         if (hwSize > 0 && hwType == DEVPROP_TYPE_STRING_LIST) {
             WCHAR *hw = (WCHAR *)malloc(hwSize);
             if (hw != nullptr &&
@@ -85,26 +212,47 @@ static bool IsHidMaestroInterface(LPCWSTR DevicePath)
                                          &hwType, (PBYTE)hw, &hwSize, 0) == CR_SUCCESS) {
                 size_t ccTotal = hwSize / sizeof(WCHAR);
                 size_t i = 0;
+                bool transport = false;
                 while (i < ccTotal && hw[i] != L'\0') {
                     LPCWSTR id = &hw[i];
                     size_t idLen = wcslen(id);
                     for (size_t j = 0; j + 10 <= idLen; ++j) {
                         if (_wcsnicmp(id + j, L"HIDMAESTRO", 10) == 0) {
                             free(hw);
+                            HmCacheStore(DevicePath, true, generation);
                             return true;
                         }
+                        // HIDMaestro's own test for the controller
+                        // (UsbipDriverInstaller.StampOne)
+                        if (_wcsnicmp(id + j, L"USBIP_WIN2", 10) == 0)
+                            transport = true;
                     }
                     i += idLen + 1;
                 }
+                if (transport)
+                    unmarkedTransport = true;
+            } else {
+                settled = false;
             }
             free(hw);
+        } else if (cr != CR_NO_SUCH_VALUE) {
+            settled = false;
         }
 
         DEVINST parent = 0;
-        if (CM_Get_Parent(&parent, devInst, 0) != CR_SUCCESS) break;
+        CONFIGRET parentResult = CM_Get_Parent(&parent, devInst, 0);
+        if (parentResult != CR_SUCCESS) {
+            // The root has no parent. Any other failure before the last
+            // node leaves the walk short.
+            if (parentResult != CR_NO_SUCH_DEVNODE && depth + 1 < maxDepth)
+                settled = false;
+            break;
+        }
         devInst = parent;
     }
 
+    if (settled && !unmarkedTransport)
+        HmCacheStore(DevicePath, false, generation);
     return false;
 }
 
@@ -787,6 +935,71 @@ void EnableCommunications(BOOL bEnabled);
 
 }
 
+/* Reads every path of the XUSB interface list an enumeration fetched, and
+   forgets IsHidMaestroInterface's kept answers when the list is not the one
+   the last pass read to its end (hifihedgehog/SDL#67). Both enumerations
+   that ask call it before they ask, so the battery quick path checks the
+   whole list though it stops at the first pad that answers. The lists are
+   compared by a 64-bit FNV-1a hash of each path's upper-case characters in
+   list order. A list whose detail it cannot read counts as a new one. */
+static void HmCacheListPass(HANDLE hDevInfo)
+{
+    UINT64 hash = 14695981039346656037ull;
+    bool complete = true;
+    DWORD detailSize = sizeof(DWORD) + MAX_PATH * sizeof(WCHAR);
+    PDO_DEVICE_INTERFACE_DETAIL_DATA detail = (PDO_DEVICE_INTERFACE_DETAIL_DATA)malloc(detailSize);
+
+    if (detail == nullptr)
+        complete = false;
+
+    for (DWORD index = 0; complete; ++index)
+    {
+        DO_DEVICE_INTERFACE_DATA data;
+        DWORD required = 0;
+
+        ZeroMemory(&data, sizeof(data));
+        data.cbSize = sizeof(data);
+        // The end of the list, as both enumerations read it
+        if (DriverComm::SetupDiWrapper::EnumDeviceInterfaces(hDevInfo, nullptr, &Protocol::XUSB_INTERFACE_CLASS_GUID, index, &data) == FALSE)
+            break;
+
+        detail->cbSize = sizeof(DO_DEVICE_INTERFACE_DETAIL_DATA);
+        if (DriverComm::SetupDiWrapper::GetDeviceInterfaceDetail(hDevInfo, &data, detail, detailSize, &required) == FALSE)
+        {
+            PDO_DEVICE_INTERFACE_DETAIL_DATA larger = nullptr;
+
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && required > detailSize)
+                larger = (PDO_DEVICE_INTERFACE_DETAIL_DATA)realloc(detail, required);
+            if (larger == nullptr)
+            {
+                complete = false;
+                break;
+            }
+            detail = larger;
+            detailSize = required;
+            detail->cbSize = sizeof(DO_DEVICE_INTERFACE_DETAIL_DATA);
+            if (DriverComm::SetupDiWrapper::GetDeviceInterfaceDetail(hDevInfo, &data, detail, detailSize, nullptr) == FALSE)
+            {
+                complete = false;
+                break;
+            }
+        }
+
+        for (LPCWSTR c = detail->DevicePath; *c != L'\0'; ++c)
+            hash = (hash ^ (UINT64)towupper(*c)) * 1099511628211ull;
+        // A value no character has ends each path
+        hash = (hash ^ 0x10000ull) * 1099511628211ull;
+    }
+    free(detail);
+
+    AcquireSRWLockExclusive(&g_hmCacheLock);
+    if (!complete || !g_hmCacheListKnown || hash != g_hmCacheListHash)
+        HmCacheForgetLocked();
+    g_hmCacheListKnown = complete;
+    g_hmCacheListHash = complete ? hash : 0;
+    ReleaseSRWLockExclusive(&g_hmCacheLock);
+}
+
 /////////////////////////////////////////////////////
 // QuickDriverEnum namespace
 /////////////////////////////////////////////////////
@@ -850,7 +1063,11 @@ public:
             return false;
 
         hDevInfo = hDev;
-        return DriverComm::SetupDiWrapper::GetClassDevs(hDevInfo, &Protocol::XUSB_INTERFACE_CLASS_GUID, nullptr, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
+        if (DriverComm::SetupDiWrapper::GetClassDevs(hDevInfo, &Protocol::XUSB_INTERFACE_CLASS_GUID, nullptr, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT) == FALSE)
+            return false;
+
+        HmCacheListPass(hDevInfo);
+        return true;
     }
 
     bool GetNext(LPHANDLE phDevice)
@@ -1137,6 +1354,8 @@ HRESULT EnumerateXInputDevices()
         DriverComm::SetupDiWrapper::DestroyDeviceInfoList(hDeviceInfoList);
         return E_FAIL;
     }
+
+    HmCacheListPass(hDeviceInfoList);
 
     MemberIndex = 0;
     while (1)
@@ -3197,6 +3416,11 @@ BOOL Close(bool ContinueHost)
     DeviceList::Close();
     DeviceEnum::Close();
     DriverComm::Close();
+
+    // At FreeLibrary only: at process exit another thread can have died
+    // holding the lock, and the system frees the memory
+    if (!ContinueHost)
+        HmCacheForget();
 
     UnregisterUtcEventProvider();
     CleanupOverrides();

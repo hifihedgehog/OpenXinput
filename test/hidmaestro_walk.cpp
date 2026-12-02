@@ -26,6 +26,26 @@
 //    no HIDMaestro interface is opened.
 // 4. The battery quick path, which asks interfaces in list order and takes
 //    the first answer, skips HIDMaestro's too.
+//
+// The answers are kept per interface path (hifihedgehog/SDL#67). The
+// Bluetooth pad of HIDMaestro 2.4.2 follows its source: an SWD node of its
+// driver under the segment a real Bluetooth LE pad's HID child carries, with
+// the address 000000000000, and the HID child that carries the XUSB
+// interface and HID\HIDMaestro (PresentationPlan.cs, BluetoothSegment,
+// DeviceManager.cs and data-driven-devices.md at v2.4.2). No record of one
+// exists on the PCs whose records the other trees come from.
+//
+// 5. A second ask of a path reads no tree, for a yes and for a no, and the
+//    2.4.2 pad's first ask is four cfgmgr32 calls.
+// 6. Battery reads after the first read no tree while the list holds.
+// 7. A list that gains or loses an interface forgets every answer, and a
+//    path that comes back with another tree gets that tree's answer.
+// 8. A walk that a cfgmgr32 failure cut short keeps nothing, and neither
+//    does a list whose detail fails.
+// 9. A no read through a usbip-win2 host controller without HIDMaestro's
+//    hardware ID is asked again, so the ID's late arrival answers yes.
+// 10. Past 64 paths every answer stays right, and an answer read while the
+//     answers were forgotten is not kept.
 
 #include "../src/OpenXinputInternal.h"
 #include <usbspec.h>
@@ -105,6 +125,11 @@ static std::vector<int> listed; // the interfaces Windows lists, in its order
 static std::vector<FakeHandle> handles;
 static unsigned interfaceLookups, locates, propertyCalls, parentCalls;
 static unsigned unknownOpens, badIo, otherIo, doubleCloses, unexpectedListCalls;
+static unsigned listPasses;               // the lists the device object calls gave
+static std::vector<int> failingIdReads;   // nodes whose hardware IDs cannot be read
+static std::vector<int> failingIdData;    // nodes whose IDs' size reads and whose IDs do not
+static std::vector<int> failingParents;   // nodes whose parent cannot be read
+static int failingDetail;                 // the list member whose detail cannot be read, or -1
 
 static void Reset()
 {
@@ -114,6 +139,29 @@ static void Reset()
     handles.clear();
     interfaceLookups = locates = propertyCalls = parentCalls = 0;
     unknownOpens = badIo = otherIo = doubleCloses = unexpectedListCalls = 0;
+    listPasses = 0;
+    failingIdReads.clear();
+    failingIdData.clear();
+    failingParents.clear();
+    failingDetail = -1;
+    // Each case has its own device tree
+    HmCacheForget();
+}
+
+// Every cfgmgr32 call the walk made
+static unsigned TreeReads()
+{
+    return interfaceLookups + locates + propertyCalls + parentCalls;
+}
+
+static bool Contains(const std::vector<int>& list, int value)
+{
+    for (int item : list) {
+        if (item == value) {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct Hop {
@@ -303,6 +351,7 @@ static BOOL WINAPI ListClass(HANDLE list, const GUID* guid, LPCWSTR, DWORD flags
         ++unexpectedListCalls;
         return FALSE;
     }
+    ++listPasses;
     return TRUE;
 }
 
@@ -326,6 +375,10 @@ static BOOL WINAPI ListDetail(HANDLE list, PDO_DEVICE_INTERFACE_DATA data, PDO_D
 {
     if (list != ListHandle || !data || data->Reserved >= listed.size()) {
         ++unexpectedListCalls;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (static_cast<int>(data->Reserved) == failingDetail) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -705,7 +758,9 @@ static void TestPersonaAlone()
         XINPUT_CAPABILITIES capabilities = {};
         CHECK(OpenXInputGetCapabilities(0, 0, &capabilities) == ERROR_DEVICE_NOT_CONNECTED);
         // Every empty slot asked about listed the interfaces again
-        CHECK(interfaceLookups >= XUSER_MAX_COUNT);
+        CHECK(listPasses >= XUSER_MAX_COUNT);
+        // The list held, so the persona's tree was read once
+        CHECK(interfaceLookups == 1 && locates == 1);
     }
     // The interface was classified and never opened
     CHECK(interfaces[persona].opens == 0);
@@ -798,6 +853,349 @@ static void TestQuickPath()
     CHECK(interfaces[alone].batteryAsks == 0);
 }
 
+// PadForge's default profile, xbox-series-xs-bt, on HIDMaestro 2.4.2: the
+// HID child xinputhid serves under the SWD node of HIDMaestro's driver. The
+// child takes its parent's segment in its path and HID\ forms of its
+// parent's hardware IDs.
+static int AddBluetoothPersona(bool list)
+{
+    const int node = AddChain({
+        {L"HID\\{00001812-0000-1000-8000-00805F9B34FB}&DEV&VID_045E&PID_0B13&REV_0523&000000000000&IG_00\\1&2B3C4D5E&0&0000",
+         {L"HID\\VID_045E&PID_0B13&IG_00", L"HID\\HIDMaestroGamepad", L"HID\\HIDMaestro", L"HID_DEVICE_SYSTEM_GAME",
+          L"HID_DEVICE_UP:0001_U:0005", L"HID_DEVICE"}},
+        {L"SWD\\{00001812-0000-1000-8000-00805F9B34FB}&DEV&VID_045E&PID_0B13&REV_0523&000000000000&IG_00\\HM_0000",
+         {L"root\\VID_045E&PID_0B13&IG_00", L"root\\HIDMaestroGamepad", L"root\\HIDMaestro"}},
+        {L"HTREE\\ROOT\\0", {}},
+    });
+    const int iface = AddInterface(L"\\\\?\\HID#{00001812-0000-1000-8000-00805f9b34fb}&Dev&VID_045e&PID_0b13&REV_0523&000000000000&IG_00#1&2b3c4d5e&0&0000#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}",
+                                   node, 0x045E, 0x0B13, BATTERY_LEVEL_FULL);
+    if (list) {
+        listed.push_back(iface);
+    }
+    return iface;
+}
+
+static int FindNode(const wchar_t* instance)
+{
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].instance == instance) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+static DWORD Battery(XINPUT_BATTERY_INFORMATION* battery)
+{
+    *battery = {};
+    return OpenXInputGetBatteryInformation(0, XINPUT_DEVTYPE_GAMEPAD, battery);
+}
+
+// 5. A second ask of a path reads no tree
+static void TestKept()
+{
+    // The 2.4.2 pad: no HIDMaestro in its path, the ID on its own node
+    const int persona = AddBluetoothPersona(false);
+    CHECK(interfaces[persona].path.find(L"HIDMaestro") == std::wstring::npos);
+    CHECK(Walk(persona));
+    // The instance ID, the node, and the hardware IDs twice
+    CHECK(interfaceLookups == 1 && locates == 1 && propertyCalls == 2 && parentCalls == 0);
+    CHECK(nodes[interfaces[persona].node].reads == 1);
+    CHECK(Walk(persona));
+    CHECK(TreeReads() == 4);
+
+    // A real pad over Bluetooth, whose path differs in the address alone,
+    // keeps its no
+    const int real = AddBluetoothPad(false);
+    CHECK(!Walk(real));
+    const unsigned afterWalk = TreeReads();
+    CHECK(afterWalk > 4);
+    CHECK(!Walk(real));
+    CHECK(Walk(persona));
+    CHECK(TreeReads() == afterWalk);
+
+    // The same path in other letters is the same interface
+    std::wstring upper = interfaces[persona].path;
+    for (auto& c : upper) {
+        c = static_cast<wchar_t>(towupper(c));
+    }
+    CHECK(IsHidMaestroInterface(upper.c_str()));
+    CHECK(TreeReads() == afterWalk);
+}
+
+// 6. Battery reads through the API read the tree once per interface
+static void TestQuickPathKept()
+{
+    const int persona = AddBluetoothPersona(true);
+    const int real = AddBluetoothPad(true);
+    {
+        Library library;
+        XINPUT_BATTERY_INFORMATION battery;
+        CHECK(Battery(&battery) == ERROR_SUCCESS);
+        CHECK(battery.BatteryLevel == interfaces[real].batteryLevel);
+        const unsigned first = TreeReads();
+        CHECK(first > 0);
+        for (int read = 0; read < 3; ++read) {
+            CHECK(Battery(&battery) == ERROR_SUCCESS);
+            CHECK(battery.BatteryLevel == interfaces[real].batteryLevel);
+        }
+        // Each read listed the interfaces, and the list held
+        CHECK(listPasses == 4);
+        CHECK(TreeReads() == first);
+    }
+    CHECK(interfaces[persona].opens == 0 && interfaces[persona].batteryAsks == 0);
+    CHECK(interfaces[real].batteryAsks == 4);
+}
+
+// 7. A persona on HIDMaestro's host controller, then a real pad at the same
+//    path on a USB port. Asked through the battery quick path, or through
+//    the slots, which the main enumeration fills.
+static void TestPathComesBack(bool slots)
+{
+    Reset();
+    const wchar_t* path = L"\\\\?\\HID#VID_045E&PID_02FF&IG_00#6&7f8091a2&0&0000#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}";
+    const int onHost = AddChain(GipPad(L"HID\\VID_045E&PID_02FF&IG_00\\6&7F8091A2&0&0000",
+                                       L"USB\\VID_045E&PID_02FF&IG_00\\00&00&0000112233445566",
+                                       L"USB\\VID_045E&PID_0B12\\3039363031323334353637383930",
+                                       {L"USB\\VID_045E&PID_0B12&REV_0503", L"USB\\VID_045E&PID_0B12"},
+                                       EmulatedHostParents(true)));
+    const int moved = AddInterface(path, onHost, 0x045E, 0x0B12, BATTERY_LEVEL_MEDIUM);
+    listed.push_back(moved);
+    {
+        Library library;
+        XINPUT_BATTERY_INFORMATION battery;
+        XINPUT_STATE state;
+        auto ask = [&]() { return slots ? State(0, &state) : Battery(&battery); };
+        CHECK(ask() == ERROR_DEVICE_NOT_CONNECTED);
+        listed.clear();
+        CHECK(ask() == ERROR_DEVICE_NOT_CONNECTED);
+        // The persona's nodes are gone
+        for (auto& gone : nodes) {
+            gone.instance += L"\\REMOVED";
+        }
+        interfaces[moved].node = AddChain(GipPad(L"HID\\VID_045E&PID_02FF&IG_00\\6&7F8091A2&0&0000",
+                                                 L"USB\\VID_045E&PID_02FF&IG_00\\00&00&0000112233445566",
+                                                 L"USB\\VID_045E&PID_0B12\\3039363031323334353637383930",
+                                                 {L"USB\\VID_045E&PID_0B12&REV_0503", L"USB\\VID_045E&PID_0B12"},
+                                                 RealPortParents()));
+        listed.push_back(moved);
+        CHECK(ask() == ERROR_SUCCESS);
+        if (slots) {
+            CHECK(state.Gamepad.sThumbLX == static_cast<SHORT>(interfaces[moved].product));
+            CHECK(SlotPath(0) == interfaces[moved].path);
+        } else {
+            CHECK(battery.BatteryLevel == BATTERY_LEVEL_MEDIUM);
+        }
+    }
+    CHECK(interfaces[moved].opens >= 1);
+}
+
+// 7. A list change forgets every answer
+static void TestListChange()
+{
+    const int persona = AddBluetoothPersona(true);
+    const int real = AddBluetoothPad(true);
+    {
+        Library library;
+        XINPUT_BATTERY_INFORMATION battery;
+        CHECK(Battery(&battery) == ERROR_SUCCESS);
+        unsigned reads = TreeReads();
+
+        // An interface joins the list: the next read asks the persona and
+        // the real pad again, and the one after asks nothing
+        const int wired = AddWiredPad(true);
+        CHECK(Battery(&battery) == ERROR_SUCCESS);
+        CHECK(TreeReads() > reads);
+        reads = TreeReads();
+        CHECK(Battery(&battery) == ERROR_SUCCESS);
+        CHECK(TreeReads() == reads);
+
+        // It leaves again: asked again
+        listed.pop_back();
+        CHECK(Battery(&battery) == ERROR_SUCCESS);
+        CHECK(TreeReads() > reads);
+        CHECK(interfaces[wired].opens == 0);
+
+        // The same members in another order give the same answers
+        std::swap(listed[0], listed[1]);
+        CHECK(Battery(&battery) == ERROR_SUCCESS);
+        CHECK(battery.BatteryLevel == interfaces[real].batteryLevel);
+    }
+    CHECK(interfaces[persona].opens == 0);
+
+    // A path that leaves and comes back with another tree, through each
+    // enumeration alone
+    for (int slots = 0; slots < 2; ++slots) {
+        TestPathComesBack(slots != 0);
+    }
+}
+
+// 8. A walk cut short keeps nothing, and a list whose detail fails forgets
+static void TestShortWalks()
+{
+    // The interface is listed before its node can be located
+    interfaces.push_back({L"\\\\?\\TEST#EARLY#0#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}", -1, 0x045E, 0x0B13, 0, 0, 0, 0, 0});
+    CHECK(!Walk(0));
+    interfaces[0].node = AddChain({{L"TEST\\EARLY\\0", {L"HID\\HIDMaestro"}}, {L"HTREE\\ROOT\\0", {}}});
+    CHECK(Walk(0));
+
+    // A node whose hardware IDs cannot be read, on a tree with no marker
+    Reset();
+    int real = AddBluetoothPad(false);
+    const int middle = FindNode(L"BTHLE\\DEV_0123456789AB\\9&4F506172&1&0123456789AB");
+    CHECK(middle >= 0);
+    failingIdReads.push_back(middle);
+    CHECK(!Walk(real));
+    unsigned reads = TreeReads();
+    CHECK(!Walk(real));
+    CHECK(TreeReads() > reads);
+    failingIdReads.clear();
+    CHECK(!Walk(real));
+    reads = TreeReads();
+    CHECK(!Walk(real));
+    CHECK(TreeReads() == reads);
+
+    // A node whose IDs' size reads and whose IDs then do not
+    Reset();
+    real = AddBluetoothPad(false);
+    failingIdData.push_back(FindNode(L"BTHLE\\DEV_0123456789AB\\9&4F506172&1&0123456789AB"));
+    CHECK(!Walk(real));
+    reads = TreeReads();
+    CHECK(!Walk(real));
+    CHECK(TreeReads() > reads);
+    failingIdData.clear();
+
+    // A parent that cannot be read before the walk's last node
+    Reset();
+    real = AddBluetoothPad(false);
+    failingParents.push_back(interfaces[real].node);
+    CHECK(!Walk(real));
+    reads = TreeReads();
+    CHECK(!Walk(real));
+    CHECK(TreeReads() > reads);
+    failingParents.clear();
+
+    // A list whose detail fails is a new list each time
+    Reset();
+    const int persona = AddBluetoothPersona(true);
+    {
+        Library library;
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        reads = TreeReads();
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        CHECK(TreeReads() == reads);
+        failingDetail = 0;
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        CHECK(TreeReads() > reads);
+        reads = TreeReads();
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        CHECK(TreeReads() > reads);
+        // Read again whole, the list is new once and then holds
+        failingDetail = -1;
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        reads = TreeReads();
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        CHECK(TreeReads() == reads);
+
+        // A path longer than MAX_PATH joins: the detail grows, the list is
+        // read whole, and it holds after that
+        std::wstring longPath = L"\\\\?\\TEST#" + std::wstring(300, L'L') + L"#0#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}";
+        listed.push_back(AddInterface(longPath.c_str(), -1, 0, 0, 0));
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        reads = TreeReads();
+        HmCacheListPass(ListHandle);
+        CHECK(Walk(persona));
+        CHECK(TreeReads() == reads);
+    }
+}
+
+// 9. HIDMaestro's ID on the usbip-win2 host controller can come after the
+//    persona's interface is listed
+static void TestUnmarkedHost()
+{
+    // The Xbox Series form, four below the host controller
+    int node = AddChain(GipPad(L"HID\\VID_045E&PID_02FF&IG_00\\6&7F8091A2&0&0000",
+                               L"USB\\VID_045E&PID_02FF&IG_00\\00&00&0000112233445566",
+                               L"USB\\VID_045E&PID_0B13\\HM7A1FDF0FD306",
+                               {L"USB\\VID_045E&PID_0B13&REV_0503", L"USB\\VID_045E&PID_0B13"},
+                               EmulatedHostParents(false)));
+    int iface = AddInterface(L"\\\\?\\HID#VID_045E&PID_02FF&IG_00#6&7f8091a2&0&0000#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}",
+                             node, 0x045E, 0x0B13, 0);
+    CHECK(!Walk(iface));
+    unsigned reads = TreeReads();
+    CHECK(!Walk(iface));
+    CHECK(TreeReads() > reads);
+    const int host = FindNode(L"ROOT\\USB\\0000");
+    CHECK(host >= 0);
+    nodes[host].hardware.push_back(L"ROOT\\HIDMAESTRO_UDE");
+    CHECK(Walk(iface));
+    reads = TreeReads();
+    CHECK(Walk(iface));
+    CHECK(TreeReads() == reads);
+
+    // The Xbox 360 form, two below
+    Reset();
+    iface = AddXbox360(L"USB\\VID_045E&PID_028E\\HM0123456789AB",
+                       L"\\\\?\\USB#VID_045E&PID_028E#HM0123456789AB#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}",
+                       EmulatedHostParents(false), false);
+    CHECK(!Walk(iface));
+    reads = TreeReads();
+    CHECK(!Walk(iface));
+    CHECK(TreeReads() > reads);
+    nodes[FindNode(L"ROOT\\USB\\0000")].hardware.push_back(L"ROOT\\HIDMAESTRO_UDE");
+    CHECK(Walk(iface));
+}
+
+// 10. The table's capacity and its generation
+static void TestCapacity()
+{
+    // Seventy real pads, then a persona
+    std::vector<int> pads;
+    for (int i = 0; i < 70; ++i) {
+        const std::wstring index = std::to_wstring(i);
+        nodes.push_back({L"TEST\\PAD\\" + index, -1, {L"TEST\\PAD"}, 0});
+        pads.push_back(AddInterface((L"\\\\?\\TEST#PAD#" + index + L"#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}").c_str(),
+                                    static_cast<int>(nodes.size()) - 1, 0x045E, 0x0B12, 0));
+    }
+    const int persona = AddBluetoothPersona(false);
+    for (int pad : pads) {
+        CHECK(!Walk(pad));
+    }
+    CHECK(Walk(persona));
+    const unsigned first = TreeReads();
+    const unsigned perPad = 5; // the instance ID, the node, the IDs twice, the parent
+    // The first 64 answers were kept, and the last six and the persona were not
+    for (int pad : pads) {
+        CHECK(!Walk(pad));
+    }
+    CHECK(Walk(persona));
+    CHECK(TreeReads() == first + 6 * perPad + 4);
+
+    // An answer read while the answers were forgotten is not kept
+    Reset();
+    const int late = AddBluetoothPersona(false);
+    bool isHidMaestro = false;
+    DWORD generation = 0;
+    CHECK(!HmCacheLookup(interfaces[late].path.c_str(), &isHidMaestro, &generation));
+    HmCacheForget();
+    HmCacheStore(interfaces[late].path.c_str(), false, generation);
+    CHECK(!HmCacheLookup(interfaces[late].path.c_str(), &isHidMaestro, &generation));
+    CHECK(Walk(late));
+
+    // A path kept once is kept once, with its first answer
+    CHECK(HmCacheLookup(interfaces[late].path.c_str(), &isHidMaestro, &generation) && isHidMaestro);
+    HmCacheStore(interfaces[late].path.c_str(), false, generation);
+    CHECK(g_hmCacheCount == 1);
+    CHECK(HmCacheLookup(interfaces[late].path.c_str(), &isHidMaestro, &generation) && isHidMaestro);
+}
+
 } // namespace walk_test
 
 static CONFIGRET WINAPI Fake_CM_Get_Device_Interface_PropertyW(LPCWSTR path, const DEVPROPKEY* key,
@@ -865,6 +1263,9 @@ static CONFIGRET WINAPI Fake_CM_Get_DevNode_PropertyW(DEVINST node, const DEVPRO
         !IsEqualDevPropKey(*key, DEVPKEY_Device_HardwareIds)) {
         return CR_INVALID_DEVNODE;
     }
+    if (Contains(failingIdReads, static_cast<int>(node - 1))) {
+        return CR_FAILURE;
+    }
     Node& target = nodes[node - 1];
     if (target.hardware.empty()) {
         return CR_NO_SUCH_VALUE;
@@ -875,6 +1276,9 @@ static CONFIGRET WINAPI Fake_CM_Get_DevNode_PropertyW(DEVINST node, const DEVPRO
     if (!buffer || *size < needed) {
         *size = needed;
         return CR_BUFFER_SMALL;
+    }
+    if (Contains(failingIdData, static_cast<int>(node - 1))) {
+        return CR_FAILURE;
     }
     std::memcpy(buffer, list.data(), needed);
     *size = needed;
@@ -889,6 +1293,9 @@ static CONFIGRET WINAPI Fake_CM_Get_Parent(PDEVINST parent, DEVINST node, ULONG 
     ++parentCalls;
     if (!parent || node == 0 || node > nodes.size()) {
         return CR_INVALID_DEVNODE;
+    }
+    if (Contains(failingParents, static_cast<int>(node - 1))) {
+        return CR_FAILURE;
     }
     if (nodes[node - 1].parent < 0) {
         return CR_NO_SUCH_DEVNODE;
@@ -960,6 +1367,12 @@ int main()
     Run("a HIDMaestro Xbox Series pad on USB/IP has no slot", TestPersonaAlone);
     Run("real pads keep their slots beside HIDMaestro's interfaces", TestRealPadsKeepSlots);
     Run("the battery quick path skips HIDMaestro's interfaces", TestQuickPath);
+    Run("a second ask of a path reads no tree", TestKept);
+    Run("battery reads read the tree once per interface", TestQuickPathKept);
+    Run("a list change forgets every answer", TestListChange);
+    Run("a walk cut short keeps nothing", TestShortWalks);
+    Run("an unmarked usbip-win2 host controller is asked again", TestUnmarkedHost);
+    Run("the table's capacity and generation", TestCapacity);
     std::printf("SUMMARY cases=%u checks=%u failures=%u\n", cases, checks, failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
